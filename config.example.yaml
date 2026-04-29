@@ -1,0 +1,96 @@
+# claude-affinity-proxy 配置示例
+# 所有字段均可通过环境变量覆盖（详见 README）。
+
+# 代理监听地址（host:port；":8787" 表示监听所有网卡）。
+listen: ":8787"
+
+# 上游 new-api 的 base URL。仅使用 scheme + host[:port]，请求路径会原样保留。
+upstream: "http://127.0.0.1:3000"
+
+# 命中亲和规则时注入到上游请求的 header 名称。
+header_name: "X-Affinity-Key"
+
+# slog 日志级别：debug | info | warn | error
+log_level: "info"
+
+# 日志输出与文件轮转。
+#
+# 默认 file 为空 → 仅写 stdout（与历史版本完全一致，对老部署无侵入）。
+# 设置 file 后会启用文件输出，按以下规则轮转：
+#   - 单文件达到 max_size_mb 时立即轮转
+#   - daily_rotate=true 时，每天本地 0 点强制轮转一次
+#   - 历史文件超过 max_age_days 天后自动清理
+#   - max_backups>0 时，历史文件个数也受其限制（与天数取并集）
+#
+# Docker 场景推荐把 file 写入挂载卷（例如 /app/logs/proxy.log），并把
+# also_stdout 设为 true，让 docker logs 仍能看到实时日志。
+log:
+  file: ""              # 日志文件路径；空 = 仅 stdout（向后兼容）
+  max_size_mb: 100      # 单文件大小上限（MB），达到即轮转
+  max_age_days: 14      # 历史文件保留天数（0 = 不按天数清理）
+  max_backups: 0        # 历史文件最多保留个数（0 = 不限制）
+  compress: false       # 是否 gzip 压缩历史文件（true 更省盘但 grep/tail 不便）
+  local_time: true      # 文件名时间戳与按日轮转使用本地时区（false = UTC）
+  daily_rotate: true    # 每天本地 0 点强制轮转一次（即"按天存储"）
+  also_stdout: false    # 是否同时写一份到 stdout（容器场景常用）
+
+# 控制哪些特性会触发亲和 key 的计算。
+# 关闭任意一项后，对应场景将回退到上游 new-api 的默认路由策略。
+trigger:
+  on_thinking: true   # 请求顶层包含 thinking{}，或 messages 中包含 thinking 块
+  on_tool: true       # 请求顶层包含 tools[]，或 messages 中包含 tool_use / tool_result 块
+  on_cache: true      # 请求中任意位置出现 cache_control 断点
+
+# 反向代理调优。
+#
+# 设计原则：本代理永不主动中断进行中的请求。下面所有超时默认值均为 0
+#（即"不限制"），让上游 new-api 或客户端自行决定请求何时结束。
+# 仅当你明确希望代理开始施加限制时，再设为正数。
+proxy:
+  # 流式响应的 FlushInterval，单位毫秒。
+  # -1 = 每次写入后立即 flush（推荐用于 SSE）。
+  flush_interval_ms: -1
+
+  # ----- 入站方向（客户端 -> 代理）-----
+  # 0 = 不限制。任意一项设为正数，代理就会主动中断响应过慢的客户端。
+  read_header_timeout_s: 0   # 读取请求头的最大耗时
+  read_timeout_s: 0          # 读取完整请求的最大耗时
+  write_timeout_s: 0         # 写响应的最大耗时（长连接 SSE 场景必须为 0）
+  idle_timeout_s: 0          # keep-alive 空闲超时（不影响活跃请求）
+
+  # ----- 出站方向（代理 -> 上游）-----
+  # 0 = 不限制。注意：dial / TLS 握手发生在请求开始之前；
+  # 保持为 0 时，不可达的上游只能依赖操作系统的 TCP 超时（Linux 上约 75 秒）。
+  # 仅当希望更快地放弃不可达上游时再设置。
+  dial_timeout_s: 0
+  tls_handshake_timeout_s: 0
+
+  # 优雅关闭等待时间，单位秒。
+  # 0 = 无限等待所有进行中的请求完成（推荐：代理本身从不杀掉活跃请求）。
+  # 任意正数表示在收到 SIGINT/SIGTERM 后超时强制关闭仍在运行的连接。
+  shutdown_grace_s: 0
+
+  # /v1/messages 计算亲和键时缓冲请求体的上限，单位字节。
+  #
+  # ⚠️ 这不是"请求大小硬上限"——超过此值的请求不会被代理 413 拒绝，而是
+  #    跳过亲和判断、把原始 body 字节级流式转发到上游（零额外内存）。
+  #    客户端代价：失去会话亲和能力，路由退化成上游的默认策略。是否真正
+  #    拒绝大请求由上游决定（new-api / Anthropic 都有自己的限制）。
+  #
+  #    例外：Content-Length 缺失或撒谎且实际超过此值时，代理会返回 413——
+  #    这种异常路径无法干净地回退到流式转发，按 413 拒绝是更安全的选择。
+  #
+  # 经验法则：单实例缓冲峰值内存 ≈ max_body_bytes × 同时算 hash 的请求数。
+  # 选值越小，更多请求走"超限透传"路径，对内存更友好。
+  #
+  # 推荐参考值（按"希望多大的请求能享受会话亲和"选）：
+  #   4194304   = 4  MiB  仅 Claude Code CLI / 纯文本会话（覆盖 ~99% 请求）
+  #   8388608   = 8  MiB  一般生产，含偶发 Vision 图片【推荐默认】
+  #   16777216  = 16 MiB  长上下文 + 多图
+  #   33554432  = 32 MiB  代码默认值（defaultConfig），偏宽松
+  #   50331648  = 48 MiB  需要支持 PDF / 大图集（Anthropic 单文档上限 32 MB，
+  #                       base64 编码后约 43 MB）
+  #
+  # 超过 64 MiB 不建议——超限请求走透传不算开销，调大此值只是把更多大请求
+  # 留在"算 hash"路径，会显著放大内存峰值。
+  max_body_bytes: 33554432

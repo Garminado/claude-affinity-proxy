@@ -1,0 +1,59 @@
+# claude-affinity-proxy 的开箱即用 docker compose 编排
+#
+# 使用步骤：
+#   1. cp config.example.yaml config.yaml   # 改一下 upstream 指向你的 new-api / one-api
+#   2. mkdir -p logs                         # 准备宿主日志目录
+#   3. docker compose up -d --build
+#   4. docker compose logs -f                # 看 docker 自带的实时日志（也会同步落到 ./logs/proxy.log）
+#
+# 升级：git pull && docker compose up -d --build
+
+services:
+  claude-affinity-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: claude-affinity-proxy:latest
+    container_name: claude-affinity-proxy
+    restart: unless-stopped
+
+    ports:
+      - "8787:8787"
+
+    environment:
+      # 时区影响日志时间戳与"按天轮转"的切日时机
+      TZ: Asia/Shanghai
+      # 日志级别：debug | info | warn | error
+      LOG_LEVEL: info
+      # 把日志同时落到挂载卷（仍可被 docker logs 查看，因 also_stdout=true）
+      LOG_FILE: /app/logs/proxy.log
+      # 以下变量按需打开（环境变量优先级最高，会覆盖 config.yaml）
+      # LISTEN_ADDR: ":8787"
+      # UPSTREAM_URL: "http://new-api:3000"
+      # HEADER_NAME: "X-Affinity-Key"
+
+    volumes:
+      # 配置文件按只读挂载，避免容器内误改
+      - ./config.yaml:/app/config.yaml:ro
+      # 日志目录持久化到宿主机，供 grep / tail / 长期归档使用
+      - ./logs:/app/logs
+
+    # 限制 docker 自带日志体积，避免容器长时间运行后撑爆磁盘
+    # （文件日志本身已经按 100 MB / 14 天轮转）
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+    # 与代理的 shutdown_grace_s 保持一致：等待进行中的 SSE / 长请求自然结束
+    # 若你把 shutdown_grace_s 改成正数，请同步调整本字段
+    stop_grace_period: 30s
+
+    # 简易 TCP 健康检查：仅验证监听端口是否就绪，不向上游打真实请求
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8787 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
